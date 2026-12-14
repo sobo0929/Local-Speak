@@ -1,0 +1,69 @@
+name: Generate Tagalog pronunciation
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/tagalog-audio.yml']
+permissions:
+  contents: write
+concurrency:
+  group: tagalog-pronunciation
+  cancel-in-progress: false
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install speech generator
+        run: python -m pip install edge-tts gTTS
+      - name: Generate Filipino MP3 files
+        shell: bash
+        run: |
+          python - <<'PY'
+          import asyncio, json, re, pathlib, subprocess
+          import edge_tts
+          from gtts import gTTS
+          html=pathlib.Path('index.html').read_text(encoding='utf-8')
+          data=json.JSONDecoder().raw_decode(html.split('const DATA=',1)[1])[0]
+          out=pathlib.Path('generated/tl')
+          out.mkdir(parents=True,exist_ok=True)
+          items=[(f'{d}-{i}',item['s']) for d,lesson in enumerate(data['tl']) for i,item in enumerate(lesson['items'])]
+          async def generate():
+              for key, phrase in items:
+                  path=out/(key+'.mp3')
+                  for attempt in range(3):
+                      try:
+                          await edge_tts.Communicate(phrase,'fil-PH-BlessicaNeural').save(str(path))
+                          if path.stat().st_size<500: raise ValueError('empty audio')
+                          break
+                      except Exception as exc:
+                          if attempt==2:
+                              await asyncio.to_thread(gTTS(phrase,lang='tl').save,str(path))
+                          else: await asyncio.sleep(1+attempt)
+                  subprocess.run(['ffprobe','-v','error','-select_streams','a:0','-show_entries','stream=codec_name','-of','csv=p=0',str(path)],check=True,capture_output=True)
+              (out.parent/'manifest.json').write_text(json.dumps(dict(items),ensure_ascii=False),encoding='utf-8')
+              print(f'Generated {len(items)} MP3 files')
+          asyncio.run(generate())
+          PY
+      - name: Publish generated audio to dedicated branch
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f generated
+          git stash push --include-untracked -m generated-audio
+          if git ls-remote --exit-code --heads origin pronunciation-audio; then
+            git fetch origin pronunciation-audio
+            git switch -C pronunciation-audio origin/pronunciation-audio
+          else
+            git switch --orphan pronunciation-audio
+          fi
+          git stash pop
+          git add -f generated
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "Publish Tagalog pronunciation MP3 files"
+          git push origin HEAD:pronunciation-audio
